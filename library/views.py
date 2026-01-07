@@ -5,13 +5,14 @@ from .serializers import AuthorSerializer, BookSerializer, MemberSerializer, Loa
 from rest_framework.decorators import action
 from django.utils import timezone
 from .tasks import send_loan_notification
+from datetime import timedelta
 
 class AuthorViewSet(viewsets.ModelViewSet):
     queryset = Author.objects.all()
     serializer_class = AuthorSerializer
 
 class BookViewSet(viewsets.ModelViewSet):
-    queryset = Book.objects.all()
+    queryset = Book.objects.select_related('author').all()
     serializer_class = BookSerializer
 
     @action(detail=True, methods=['post'])
@@ -29,6 +30,7 @@ class BookViewSet(viewsets.ModelViewSet):
         book.save()
         send_loan_notification.delay(loan.id)
         return Response({'status': 'Book loaned successfully.'}, status=status.HTTP_201_CREATED)
+        
 
     @action(detail=True, methods=['post'])
     def return_book(self, request, pk=None):
@@ -49,6 +51,40 @@ class MemberViewSet(viewsets.ModelViewSet):
     queryset = Member.objects.all()
     serializer_class = MemberSerializer
 
+    @action(detail=False, methods=['get'])
+    def top_active(self, request):
+        top_members = Member.objects.annotate(active_loans=Count('loans', filter=Q(loans__is_returend=False))).order_by('-active_loans')[:5]
+        
+        data = [
+            {'member_id': member.id, 
+            'username': member.user.username, 
+            'email': member.user.email,
+            'active_loans': member.active_loans
+            } 
+            for member in top_members]
+        return Response(data, status=status.HTTP_200_OK)
+
 class LoanViewSet(viewsets.ModelViewSet):
     queryset = Loan.objects.all()
     serializer_class = LoanSerializer
+
+
+    @action(detail=True, methods=['post'])
+    def extend_due_date(self, request, pk=None):
+        loan = self.get_object()
+        additional_days = int(request.data.get('additional_days', 0))
+        if loan.is_returned or loan.due_date < timezone.now().date():
+            return Response({'error': 'Loan is already overdue or returned.'}, status=status.HTTP_400_BAD_REQUEST)
+
+        try:
+            additional_days = int(additional_days)
+            if additional_days <= 0:
+                raise ValueError
+        except (ValueError, TypeError):
+            return Response({'error': 'additional_days must be a positive integer.'}, status=status.HTTP_400_BAD_REQUEST)
+
+        loan.due_date += timezone.timedelta(days=additional_days)
+        loan.save()
+
+        serializer = self.get_serializer(loan)
+        return Response(serializer.data, status=status.HTTP_200_OK)
